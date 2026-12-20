@@ -14,7 +14,7 @@ This is a curated, redacted record of the prompts that steered Utsav Darbar. Pro
 | 6. Revisit who controls cancellations | Asked whether cancellation should be manual, considered user control, then directed: "make it hybrid then". | Kept automatic replanning as the default and added manual move/cancel controls for upcoming events, with feasibility checks and completed-event locks. | Targeted checks covered valid and invalid moves, manual cancellation, completed-event protection, change-log consistency, and budget constraints. |
 | 7. Apply the transition to another action | "make the changes same for explore schedule same as that" | Reused the staged glow-and-check transition for Explore the schedule, with schedule-specific progress text before scrolling to the planner. | Build and lint passed after the interaction was added. |
 | 8. Document the project and AI use | Asked for a proper README, then specified a prompt log showing iterative steering and testing rather than blind copy-paste. | Added setup and usage documentation here alongside the README, including the decisions, revisions, checks, and known scope mismatch. | Checked documented commands and features against the package scripts and source. |
-| 9. Prepare for live case evaluation | Required up to 100 sequential requests, each answered within 30 seconds; identified Vercel hosting, but did not yet have the organizer's request schema. | Added a stateless Vercel case endpoint and health check for the current built-in scenario, with input validation and explicit error responses. | Ran 100 sequential local handler requests: all passed, 448 ms total and 42 ms slowest reported response. This is a local handler test, not a live Vercel test. |
+| 9. Prepare for live case evaluation | Required up to 100 sequential requests, each answered within 30 seconds; identified Vercel hosting, but did not yet have the organizer's request schema. | Added a stateless Vercel case endpoint and health check for the current built-in scenario, with input validation and explicit error responses. | Ran 100 sequential local handler requests: all passed, 448 ms total and 42 ms slowest reported response. Then verified the deployed health route and one live case request. |
 
 ## Verification record
 
@@ -22,6 +22,7 @@ This is a curated, redacted record of the prompts that steered Utsav Darbar. Pro
 - `npm run lint` - passed after the UI and transition changes.
 - JavaScript planner assertions - passed for manual cancellation, feasible and infeasible moves, completed-event locking, score/change-log consistency, and the final budget-constrained plan.
 - API handler test - passed 100 sequential requests locally, plus invalid-method, invalid-content-type, invalid-budget, and health-check cases.
+- Live Vercel smoke test - health check and one case request passed; the case returned all five stages, final spend INR 338,200, and E14 in V04 in 61 ms reported processing time.
 - Python planner/report validation - passed during the scheduling and scorecard revisions.
 - No automated browser or visual-regression test suite is configured; the supplied recording was used as a motion reference, not as an automated pass/fail test.
 
@@ -29,7 +30,7 @@ This is a curated, redacted record of the prompts that steered Utsav Darbar. Pro
 
 The original speed-focused prompt said "No file import or saved sessions." The current app nevertheless has browser-saved plans and JSON import/export. That is a known mismatch with the original scope, not something this log treats as compliant; remove those features or explicitly approve the expanded scope before claiming strict adherence to that requirement.
 
-The case API contract is also provisional: the organizers' exact payload schema and endpoint path are unknown. The live Vercel URL has not yet been updated with this endpoint, so it must be deployed and checked before it can serve judging traffic.
+The case API contract is still provisional: the organizers' exact payload schema and endpoint path are unknown. The documented `/api/case` request was verified against Vercel, but only one live case was sent; the 100-request check was local, not a live load test.
 
 ## What this log demonstrates
 
