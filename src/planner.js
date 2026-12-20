@@ -89,13 +89,16 @@ function occ(plan) {
   return { venueBusy, volunteerBusy, load }
 }
 
-function find(state, eventId, now, preferred, previousVols, left) {
+function find(state, eventId, now, preferred, previousVols, left, constraints = {}) {
   const event = EVENTS[eventId]
   const { venueBusy, volunteerBusy, load } = occ(state.plan)
   let best = null
   const allowed = state.allow[eventId] || Object.keys(VENUES)
+  const venues = constraints.venue ? allowed.filter((id) => id === constraints.venue) : allowed
+  const firstSlot = Math.max(now, event.window[0], constraints.slot ?? 0)
+  const lastSlot = Math.min(event.window[1], constraints.slot ?? N - 1)
 
-  for (let slot = Math.max(now, event.window[0]); slot <= event.window[1]; slot += 1) {
+  for (let slot = firstSlot; slot <= lastSlot; slot += 1) {
     const free = VOLS.filter(
       (volunteer, i) =>
         AVAIL[i](slot) &&
@@ -104,7 +107,7 @@ function find(state, eventId, now, preferred, previousVols, left) {
     )
     if (free.length < event.minimum) continue
 
-    for (const venueId of allowed) {
+    for (const venueId of venues) {
       if (
         VENUES[venueId][1] < event.demand ||
         (state.closed[venueId] ?? INF) <= slot ||
@@ -155,7 +158,7 @@ function explain(state, eventId, slot) {
   }).join('; ')
 }
 
-function replan(state, now, before) {
+function replan(state, now, before, manualChanges = []) {
   for (const [eventId, plan] of Object.entries(state.plan)) {
     if (plan.slot < now) state.status[eventId] = 'COMPLETED'
   }
@@ -262,10 +265,55 @@ function replan(state, now, before) {
     }
   }
 
+  const logBefore = Object.keys(before).length > 0 || manualChanges.length === 0
+    ? before
+    : clone(state.plan)
+  const manualErrors = []
+  for (const change of manualChanges) {
+    const eventId = change.eventId
+    if (!EVENTS[eventId] || !state.plan[eventId]) {
+      manualErrors.push(`${eventId}: manual change skipped because the event is not scheduled`)
+      continue
+    }
+    if (state.status[eventId] === 'COMPLETED' || state.plan[eventId].slot < now) {
+      manualErrors.push(`${eventId}: completed events cannot be changed`)
+      continue
+    }
+
+    if (change.type === 'cancel') {
+      delete state.plan[eventId]
+      state.status[eventId] = 'CANCELLED'
+      state.why[eventId] = change.reason || 'manually cancelled by organizer'
+      continue
+    }
+
+    const original = state.plan[eventId]
+    delete state.plan[eventId]
+    const moved = find(
+      state,
+      eventId,
+      now,
+      change.slot,
+      original.vols,
+      state.budget - spend(state),
+      { slot: change.slot, venue: change.venue },
+    )
+    if (!moved) {
+      state.plan[eventId] = original
+      manualErrors.push(
+        `${eventId}: manual move to ${label(change.slot)} ${change.venue} is infeasible`,
+      )
+      continue
+    }
+    state.plan[eventId] = moved
+    state.status[eventId] = 'SCHEDULED'
+    state.why[eventId] = `manually moved by organizer to ${label(moved.slot)} ${moved.venue}`
+  }
+
   const log = []
-  const hasBefore = Object.keys(before).length > 0
+  const hasBefore = Object.keys(logBefore).length > 0
   for (const eventId in EVENTS) {
-    const beforePlan = before[eventId]
+    const beforePlan = logBefore[eventId]
     const afterPlan = state.plan[eventId]
     if (beforePlan && state.status[eventId] === 'COMPLETED') continue
 
@@ -302,7 +350,7 @@ function replan(state, now, before) {
       ])
     }
   }
-  return log
+  return { log, logBefore, manualErrors }
 }
 
 export function validate(state, frozen) {
@@ -371,6 +419,73 @@ export function metrics(state) {
   }
 }
 
+function changeLogMatches(before, after, status, log) {
+  const expected = new Map()
+  const hasBefore = Object.keys(before).length > 0
+
+  for (const eventId in EVENTS) {
+    const oldPlan = before[eventId]
+    const newPlan = after[eventId]
+    if (oldPlan && status[eventId] === 'COMPLETED') continue
+
+    if (oldPlan && !newPlan) {
+      expected.set(eventId, ['CANCELLED', -oldPlan.cost])
+    } else if (oldPlan && newPlan) {
+      if (oldPlan.slot !== newPlan.slot || oldPlan.venue !== newPlan.venue) {
+        expected.set(eventId, ['MOVED', newPlan.cost - oldPlan.cost])
+      } else if (oldPlan.vols.join() !== newPlan.vols.join()) {
+        expected.set(eventId, ['RESTAFFED', 0])
+      }
+    } else if (newPlan && hasBefore) {
+      expected.set(eventId, ['ADDED', newPlan.cost])
+    }
+  }
+
+  return expected.size === log.length &&
+    log.every(([eventId, type, , , delta]) => {
+      const expectedChange = expected.get(eventId)
+      return expectedChange?.[0] === type && expectedChange[1] === delta
+    })
+}
+
+function scorecard(stageMetrics, errors, stageIndex, options, changeLogValid) {
+  const eventErrors = new Set(
+    errors.map((error) => error.match(/^(E\d+):/)?.[1]).filter(Boolean),
+  )
+  const feasibleCompleted = Math.max(0, stageMetrics.done - eventErrors.size)
+  const completion = 30 * feasibleCompleted / Object.keys(EVENTS).length
+  const budgetShare = stageMetrics.budget > 0
+    ? stageMetrics.spend / stageMetrics.budget
+    : Infinity
+  const eventCoverage = stageMetrics.conf / Object.keys(EVENTS).length
+  const budgetEfficiency = budgetShare > 0 && budgetShare <= 1
+    ? 20 * Math.min(1, eventCoverage / budgetShare)
+    : 0
+  const assignedVolunteers = 50 - stageMetrics.idle
+  const resources = 20 * assignedVolunteers / 50
+  const adaptationsApplied =
+    (stageIndex >= 1 && options.speakerCancels !== false ? 1 : 0) +
+    (stageIndex >= 2 && options.venuesClose !== false ? 1 : 0) +
+    (stageIndex >= 3 && options.budgetCut !== false ? 1 : 0)
+  const adaptation = 20 * adaptationsApplied / 3
+  const consistency = errors.length === 0 && changeLogValid ? 10 : 0
+  const categories = [
+    { name: 'Completed events', earned: completion, possible: 30 },
+    { name: 'Budget efficiency', earned: budgetEfficiency, possible: 20 },
+    { name: 'Resource allocation', earned: resources, possible: 20 },
+    { name: 'Disruption response', earned: adaptation, possible: 20 },
+    { name: 'Schedule and cost consistency', earned: consistency, possible: 10 },
+  ]
+
+  return {
+    total: Math.round(categories.reduce((sum, item) => sum + item.earned, 0)),
+    categories: categories.map((item) => ({
+      ...item,
+      earned: Math.round(item.earned * 10) / 10,
+    })),
+  }
+}
+
 export function simulate(blockV04 = false, options = {}) {
   const speakerCancels = options.speakerCancels !== false
   const budgetCut = options.budgetCut !== false
@@ -396,8 +511,14 @@ export function simulate(blockV04 = false, options = {}) {
   const stage = (title, now, applyUpdate, note) => {
     const before = clone(state.plan)
     applyUpdate()
-    const log = replan(state, now, stages.length ? before : {})
-    const errors = validate(state, frozen)
+    const stageIndex = stages.length
+    const { log, logBefore, manualErrors } = replan(
+      state,
+      now,
+      stageIndex ? before : {},
+      (options.manualChanges || []).filter((change) => change.stageIndex === stageIndex),
+    )
+    const errors = [...validate(state, frozen), ...manualErrors]
     frozen = {}
     for (const [eventId, plan] of Object.entries(state.plan)) {
       if (state.status[eventId] === 'COMPLETED') frozen[eventId] = clone(plan)
@@ -408,8 +529,19 @@ export function simulate(blockV04 = false, options = {}) {
       note,
       plan: clone(state.plan),
       status: { ...state.status },
+      now,
+      closed: { ...state.closed },
+      holds: [...state.holds],
+      allowed: { ...state.allow },
       log,
       metrics: current,
+      score: scorecard(
+        current,
+        errors,
+        stages.length,
+        { speakerCancels, venuesClose, budgetCut },
+        changeLogMatches(logBefore, state.plan, state.status, log),
+      ),
       previous,
       errors,
     })
@@ -439,17 +571,7 @@ export function simulate(blockV04 = false, options = {}) {
       : 'Clock D1 14-16 · slots before it are completed. No speaker update was enabled.',
   )
   stage(
-    'Update 2 · Sponsor withdraws, budget −30%',
-    4,
-    () => {
-      if (budgetCut) state.budget = reducedBudget
-    },
-    budgetCut
-      ? `Clock D2 09-11. Budget falls to ${inr(reducedBudget)}; completed spend is sunk and counts against the cap.`
-      : 'Clock D2 09-11. The sponsor budget cut was not enabled.',
-  )
-  stage(
-    'Update 3 · V03 and V06 close',
+    'Update 2 · V03 and V06 close',
     5,
     () => {
       if (venuesClose) {
@@ -459,6 +581,16 @@ export function simulate(blockV04 = false, options = {}) {
       }
     },
     'Clock D2 11-13. V03 and V06 close. Facilities offer a 120-seat V05 and a 220-seat V04 for the workshop.',
+  )
+  stage(
+    'Update 3 · Sponsor withdraws, budget −30%',
+    5,
+    () => {
+      if (budgetCut) state.budget = reducedBudget
+    },
+    budgetCut
+      ? `Clock D2 11-13. Budget falls to ${inr(reducedBudget)}; completed spend is sunk and counts against the cap.`
+      : 'Clock D2 11-13. The sponsor budget cut was not enabled.',
   )
   stage(
     'Final · Festival closed',

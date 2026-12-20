@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { EVENTS, VENUES, inr, label, simulate } from './planner'
+import { createPortal } from 'react-dom'
+import { EVENTS, N, VENUES, inr, label, simulate } from './planner'
 import './App.css'
 import './theme.css'
 
 const STAGE_LABELS = [
   'Initial plan',
   'Speaker cancellation',
-  'Budget reduction',
   'Venue closures',
+  'Budget reduction',
   'Festival complete',
 ]
 
@@ -21,11 +22,100 @@ function SummaryCard({ label: title, value, detail }) {
   )
 }
 
+function normalizeManualChanges(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter((change) => {
+    if (!change || typeof change !== 'object') return false
+    if (!Number.isInteger(change.stageIndex) || change.stageIndex < 0 || change.stageIndex > 3) {
+      return false
+    }
+    if (typeof change.eventId !== 'string' || !EVENTS[change.eventId]) return false
+    if (change.type === 'cancel') return true
+    return change.type === 'move' &&
+      Number.isInteger(change.slot) &&
+      change.slot >= 0 &&
+      change.slot < N &&
+      typeof change.venue === 'string' &&
+      Object.hasOwn(VENUES, change.venue)
+  }).map((change) => change.type === 'cancel'
+    ? {
+        stageIndex: change.stageIndex,
+        eventId: change.eventId,
+        type: 'cancel',
+        reason: typeof change.reason === 'string'
+          ? change.reason.slice(0, 200)
+          : 'manually cancelled by organizer',
+      }
+    : {
+        stageIndex: change.stageIndex,
+        eventId: change.eventId,
+        type: 'move',
+        slot: change.slot,
+        venue: change.venue,
+      })
+}
+
+function LaunchTransition({ step, target }) {
+  const isSchedule = target === 'schedule'
+  const heading = step >= 3
+    ? isSchedule ? 'Your schedule is ready' : 'Your event page is ready'
+    : isSchedule ? 'Opening your schedule' : 'Opening your event page'
+  const steps = isSchedule
+    ? [
+        'Loading your event schedule',
+        'Checking venue and volunteer conflicts',
+        'Getting your schedule controls ready',
+      ]
+    : [
+        'Building your schedule',
+        'Checking venues and volunteers',
+        'Preparing the event dashboard',
+      ]
+
+  return (
+    <div className="launch-overlay" role="status" aria-live="polite">
+      <section className={`launch-card${step >= 3 ? ' is-ready' : ''}`}>
+        <div className="launch-card-heading">
+          <span className="launch-mark">U<span>●</span></span>
+          <div>
+            <small>FESTIVAL PLANNER</small>
+            <strong>{heading}</strong>
+          </div>
+          <span className="launch-live"><i /> LIVE</span>
+        </div>
+        <div className="launch-timeline">
+          {steps.map((text, index) => {
+            const complete = step > index
+            const active = step === index
+            return (
+              <div
+                className={`launch-step${complete ? ' complete' : ''}${active ? ' active' : ''}`}
+                key={text}
+              >
+                <span className="launch-node">{complete ? '✓' : index + 1}</span>
+                <span>{text}</span>
+                <span className="launch-check" aria-hidden="true">{complete ? '✓' : ''}</span>
+              </div>
+            )
+          })}
+        </div>
+        <div className="launch-footer">
+          <span>{step >= 4 ? 'Ready to go' : 'Getting everything in place'}</span>
+          <span className="launch-status-dot" />
+        </div>
+      </section>
+    </div>
+  )
+}
+
 function App() {
   const [loadProgress, setLoadProgress] = useState(() =>
     window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 100 : 0,
   )
   const [entered, setEntered] = useState(false)
+  const [entering, setEntering] = useState(false)
+  const [launchStep, setLaunchStep] = useState(0)
+  const [launchTarget, setLaunchTarget] = useState(null)
   const [blockV04, setBlockV04] = useState(false)
   const [speakerCancels, setSpeakerCancels] = useState(true)
   const [budgetCut, setBudgetCut] = useState(true)
@@ -33,6 +123,11 @@ function App() {
   const [reducedBudget, setReducedBudget] = useState(350000)
   const [shown, setShown] = useState(0)
   const [current, setCurrent] = useState(0)
+  const [manualChanges, setManualChanges] = useState([])
+  const [editingEvent, setEditingEvent] = useState(null)
+  const [moveSlot, setMoveSlot] = useState('')
+  const [moveVenue, setMoveVenue] = useState('')
+  const [actionError, setActionError] = useState('')
   const [savedName, setSavedName] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('ALL')
@@ -46,6 +141,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const plannerRef = useRef(null)
   const fileRef = useRef(null)
+  const launchTimersRef = useRef([])
 
   useEffect(() => {
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined
@@ -61,14 +157,19 @@ function App() {
     return () => window.clearInterval(timer)
   }, [])
 
+  useEffect(() => () => {
+    launchTimersRef.current.forEach((timer) => window.clearTimeout(timer))
+  }, [])
+
   const stages = useMemo(
     () => simulate(blockV04, {
       speakerCancels,
       budgetCut,
       venuesClose,
       reducedBudget,
+      manualChanges,
     }),
-    [blockV04, speakerCancels, budgetCut, venuesClose, reducedBudget],
+    [blockV04, speakerCancels, budgetCut, venuesClose, reducedBudget, manualChanges],
   )
   const stage = stages[current]
   const moved = new Set(stage.log.filter((entry) => entry[1] === 'MOVED').map((entry) => entry[0]))
@@ -148,19 +249,57 @@ function App() {
   const goTo = (index) => {
     setShown((existing) => Math.max(existing, index))
     setCurrent(index)
+    setEditingEvent(null)
+    setActionError('')
     requestAnimationFrame(() => plannerRef.current?.scrollIntoView({ behavior: 'smooth' }))
   }
 
   const reset = () => {
     setShown(0)
     setCurrent(0)
+    setManualChanges([])
+    setEditingEvent(null)
+    setActionError('')
+  }
+
+  const startPlannerTransition = (target) => {
+    if (entering) return
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if (target === 'planner') setEntered(true)
+      else goTo(0)
+      return
+    }
+
+    setEntering(true)
+    setLaunchTarget(target)
+    setLaunchStep(0)
+    launchTimersRef.current = [
+      window.setTimeout(() => setLaunchStep(1), 460),
+      window.setTimeout(() => setLaunchStep(2), 930),
+      window.setTimeout(() => setLaunchStep(3), 1430),
+      window.setTimeout(() => setLaunchStep(4), 1900),
+      window.setTimeout(() => {
+        setEntering(false)
+        setLaunchTarget(null)
+        setLaunchStep(0)
+        if (target === 'planner') setEntered(true)
+        else goTo(0)
+      }, 2450),
+    ]
   }
 
   const getSession = () => ({
     version: 1,
     name: savedName || 'Untitled festival',
     savedAt: new Date().toISOString(),
-    configuration: { blockV04, speakerCancels, budgetCut, venuesClose, reducedBudget },
+    configuration: {
+      blockV04,
+      speakerCancels,
+      budgetCut,
+      venuesClose,
+      reducedBudget,
+      manualChanges,
+    },
   })
 
   const persistSession = () => {
@@ -186,6 +325,7 @@ function App() {
     setVenuesClose(configuration.venuesClose !== false)
     setReducedBudget(Number(configuration.reducedBudget) || 350000)
     reset()
+    setManualChanges(normalizeManualChanges(configuration.manualChanges))
     setNotice(`Loaded "${name}".`)
   }
 
@@ -217,12 +357,117 @@ function App() {
       setVenuesClose(configuration.venuesClose !== false)
       setReducedBudget(Number(configuration.reducedBudget) || 350000)
       reset()
+      setManualChanges(normalizeManualChanges(configuration.manualChanges))
       setNotice(`Imported "${session.name || file.name}".`)
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not import that JSON file.')
     } finally {
       event.target.value = ''
     }
+  }
+
+  const recordManualChange = (change) => {
+    setManualChanges((existing) => [
+      ...existing.filter(
+        (item) => item.stageIndex !== change.stageIndex || item.eventId !== change.eventId,
+      ),
+      change,
+    ])
+    setEditingEvent(null)
+    setActionError('')
+  }
+
+  const cancelEvent = (eventId) => {
+    if (!stage.plan[eventId] || stage.status[eventId] === 'COMPLETED') return
+    if (!window.confirm(`Cancel ${EVENTS[eventId].name}? The schedule and budget will be recalculated.`)) {
+      return
+    }
+    recordManualChange({
+      stageIndex: current,
+      eventId,
+      type: 'cancel',
+      reason: 'Manually cancelled by organizer',
+    })
+    setNotice(`${EVENTS[eventId].name} cancelled. The schedule has been recalculated.`)
+  }
+
+  const startMove = (eventId) => {
+    const plan = stage.plan[eventId]
+    if (!plan || stage.status[eventId] === 'COMPLETED') return
+    setEditingEvent(eventId)
+    setActionError('')
+    setMoveSlot(String(plan.slot))
+    setMoveVenue(plan.venue)
+  }
+
+  const venuesForMove = (eventId, slotValue) => {
+    const event = EVENTS[eventId]
+    const slot = Number(slotValue)
+    const offered = stage.allowed[eventId]
+    return Object.entries(VENUES)
+      .filter(([venueId, [, capacity]]) =>
+        capacity >= event.demand &&
+        (!offered || offered.includes(venueId)) &&
+        (stage.closed[venueId] == null || stage.closed[venueId] > slot) &&
+        !stage.holds.includes(`${venueId}${slot}`) &&
+        !Object.entries(stage.plan).some(([id, plan]) =>
+          id !== eventId && plan.slot === slot && plan.venue === venueId,
+        ),
+      )
+      .map(([venueId]) => venueId)
+  }
+
+  const slotsForMove = (eventId) => Array.from({ length: N }, (_, slot) => slot)
+    .filter((slot) => slot >= Math.max(stage.now, EVENTS[eventId].window[0]) &&
+      slot <= EVENTS[eventId].window[1])
+
+  const applyMove = () => {
+    if (!editingEvent || moveSlot === '') return
+    const slot = Number(moveSlot)
+    if (!venuesForMove(editingEvent, moveSlot).includes(moveVenue)) {
+      setActionError('Choose a venue with enough seats that is available at the selected time.')
+      return
+    }
+    if (stage.plan[editingEvent].slot === slot && stage.plan[editingEvent].venue === moveVenue) {
+      setActionError('That event is already scheduled at this time and venue.')
+      return
+    }
+    const change = {
+      stageIndex: current,
+      eventId: editingEvent,
+      type: 'move',
+      slot,
+      venue: moveVenue,
+    }
+    const preview = simulate(blockV04, {
+      speakerCancels,
+      budgetCut,
+      venuesClose,
+      reducedBudget,
+      manualChanges: [
+        ...manualChanges.filter(
+          (item) => item.stageIndex !== current || item.eventId !== editingEvent,
+        ),
+        change,
+      ],
+    })[current]
+    const moveError = preview.errors.find((error) =>
+      error.startsWith(`${editingEvent}: manual move`),
+    )
+    if (moveError) {
+      setActionError(moveError)
+      return
+    }
+    setActionError('')
+    recordManualChange(change)
+    setNotice(`${EVENTS[editingEvent].name} moved. The schedule has been validated.`)
+  }
+
+  const clearManualChanges = () => {
+    setManualChanges([])
+    setEditingEvent(null)
+    setActionError('')
+    setNotice('Manual changes cleared. Automatic scheduling is restored.')
   }
 
   const visibleEvents = Object.entries(EVENTS).filter(([eventId, event]) => {
@@ -238,9 +483,16 @@ function App() {
     return matchesQuery && (statusFilter === 'ALL' || status === statusFilter)
   })
 
+  const launchOverlay = entering && launchTarget
+    ? createPortal(
+        <LaunchTransition step={launchStep} target={launchTarget} />,
+        document.body,
+      )
+    : null
+
   if (!entered) {
     return (
-      <main className="loading-screen">
+      <main className={`loading-screen${entering ? ' is-entering' : ''}`}>
         <div className="loading-brand">U<span>●</span></div>
         <div className="loading-content">
           <p className="eyebrow">COLLEGE FESTIVAL PLANNER</p>
@@ -265,7 +517,11 @@ function App() {
             </div>
           </div>
           {loadProgress === 100 && (
-            <button className="button-primary enter-button" onClick={() => setEntered(true)}>
+            <button
+              className="button-primary enter-button"
+              onClick={() => startPlannerTransition('planner')}
+              disabled={entering}
+            >
               Enter the planner <span aria-hidden="true">↗</span>
             </button>
           )}
@@ -273,12 +529,13 @@ function App() {
         <div className="loading-footer">
           <span>30 events</span><span>10 venues</span><span>50 volunteers</span>
         </div>
+        {launchOverlay}
       </main>
     )
   }
 
   return (
-    <main>
+    <main className="planner-app-enter">
       <header className="page-header">
         <div>
           <a className="wordmark" href="#top" aria-label="Festival planner home">UTSAV <span>●</span></a>
@@ -294,7 +551,11 @@ function App() {
           <p className="eyebrow">FESTIVAL PLANNING, MADE FLEXIBLE</p>
           <h1>A plan that<br />moves with you.</h1>
           <p>Build your schedule, then see how it adapts when the unexpected happens.</p>
-          <button className="button-primary intro-button" onClick={() => goTo(0)}>
+          <button
+            className="button-primary intro-button"
+            onClick={() => startPlannerTransition('schedule')}
+            disabled={entering}
+          >
             Explore the schedule <span aria-hidden="true">↓</span>
           </button>
         </div>
@@ -395,13 +656,55 @@ function App() {
           <SummaryCard key={`volunteers-${current}`} label="Unassigned volunteers" value={`${stage.metrics.idle} / 50`} detail="Volunteers with no shifts" />
         </div>
 
+        <section className="case-score" aria-labelledby="score-heading">
+          <div className="score-heading">
+            <div>
+              <p className="eyebrow">DEMO RUBRIC</p>
+              <h3 id="score-heading">Case score estimate</h3>
+            </div>
+            <strong>{stage.score.total}<span> / 100</span></strong>
+          </div>
+          <div className="score-breakdown">
+            {stage.score.categories.map((category) => {
+              const percent = category.earned / category.possible * 100
+              return (
+                <div className="score-category" key={category.name}>
+                  <div className="score-label">
+                    <span>{category.name}</span>
+                    <span>{category.earned} / {category.possible}</span>
+                  </div>
+                  <div
+                    className="score-track"
+                    role="progressbar"
+                    aria-label={category.name}
+                    aria-valuemin="0"
+                    aria-valuemax={category.possible}
+                    aria-valuenow={category.earned}
+                  >
+                    <span style={{ width: `${percent}%` }} />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          <details className="score-method">
+            <summary>How this estimate is calculated</summary>
+            <p>
+              Completion is proportional to feasible events completed. Budget efficiency compares
+              event coverage with the share of budget spent. Resource allocation reflects volunteers
+              assigned at least one shift. Disruption points accrue as the three updates are applied.
+              Consistency points require clean validation and a change log matching the schedule.
+            </p>
+          </details>
+        </section>
+
         {stage.errors.length > 0 && (
           <p className="validation-error" role="alert">
             Schedule needs attention: {stage.errors.join(', ')}
           </p>
         )}
 
-        {current > 0 && current < 4 && (
+        {current < 4 && (current > 0 || stage.log.length > 0) && (
           <section className="changes" aria-labelledby="changes-heading">
             <div className="section-heading">
               <h3 id="changes-heading">Changes at this stage</h3>
@@ -426,9 +729,14 @@ function App() {
           <div className="section-heading schedule-heading">
             <div>
               <h3 id="schedule-heading">Event schedule</h3>
-              <p>Search events or filter by status.</p>
+              <p>Automatic replanning is on. Upcoming events can also be moved or cancelled manually.</p>
             </div>
             <div className="table-filters">
+              {manualChanges.length > 0 && (
+                <button className="button-secondary" onClick={clearManualChanges}>
+                  Clear manual edits ({manualChanges.length})
+                </button>
+              )}
               <label>
                 <span className="sr-only">Search events</span>
                 <input
@@ -462,11 +770,17 @@ function App() {
                   <th>Volunteers</th>
                   <th>Status</th>
                   <th className="numeric">Cost</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {visibleEvents.length ? visibleEvents.map(([eventId, event], index) => {
                   const plan = stage.plan[eventId]
+                  const canEdit = Boolean(
+                    plan && stage.status[eventId] !== 'COMPLETED' && plan.slot >= stage.now,
+                  )
+                  const isEditing = editingEvent === eventId
+                  const validVenues = isEditing ? venuesForMove(eventId, moveSlot) : []
                   const status = !plan
                     ? 'CANCELLED'
                     : stage.status[eventId] === 'COMPLETED'
@@ -474,6 +788,9 @@ function App() {
                       : moved.has(eventId)
                         ? 'MOVED'
                         : 'SCHEDULED'
+                  const manuallyChanged = manualChanges.some(
+                    (change) => change.eventId === eventId && change.stageIndex <= current,
+                  )
                   return (
                     <tr className="schedule-row" style={{ '--row-index': index }} key={eventId}>
                       <td><span className="event-id">{eventId}</span><strong>{event.name}</strong></td>
@@ -481,12 +798,83 @@ function App() {
                       <td>{plan ? label(plan.slot) : '—'}</td>
                       <td>{plan ? `${VENUES[plan.venue][0]} (${VENUES[plan.venue][1]})` : '—'}</td>
                       <td>{plan ? `${plan.vols.length} assigned` : `0 / ${event.minimum}`}</td>
-                      <td><span className={`status-pill ${status.toLowerCase()}`}>{status.toLowerCase()}</span></td>
+                      <td>
+                        <span className={`status-pill ${status.toLowerCase()}`}>{status.toLowerCase()}</span>
+                        {manuallyChanged && <span className="manual-badge">manual</span>}
+                      </td>
                       <td className="numeric">{plan ? inr(plan.cost) : '—'}</td>
+                      <td className="event-actions">
+                        {canEdit ? (
+                          <div className="action-controls">
+                            <button
+                              className="button-secondary action-button"
+                              onClick={() => {
+                                if (isEditing) {
+                                  setEditingEvent(null)
+                                  setActionError('')
+                                } else {
+                                  startMove(eventId)
+                                }
+                              }}
+                              aria-expanded={isEditing}
+                            >
+                              {isEditing ? 'Close' : 'Move'}
+                            </button>
+                            <button
+                              className="button-secondary action-button cancel-action"
+                              onClick={() => cancelEvent(eventId)}
+                            >
+                              Cancel
+                            </button>
+                            {isEditing && (
+                              <div className="move-editor">
+                                <label>
+                                  New time
+                                  <select value={moveSlot} onChange={(change) => {
+                                    const nextSlot = change.target.value
+                                    setMoveSlot(nextSlot)
+                                    const options = venuesForMove(eventId, nextSlot)
+                                    if (!options.includes(moveVenue)) setMoveVenue(options[0] || '')
+                                  }}>
+                                    {slotsForMove(eventId).map((slot) => (
+                                      <option value={slot} key={slot}>{label(slot)}</option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <label>
+                                  Venue
+                                  <select value={moveVenue} onChange={(change) => setMoveVenue(change.target.value)}>
+                                    {validVenues.map((venueId) => (
+                                      <option value={venueId} key={venueId}>
+                                        {venueId} · {VENUES[venueId][0]} ({VENUES[venueId][1]} seats)
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                {validVenues.length === 0 && (
+                                  <small>No suitable venue is available at this time.</small>
+                                )}
+                                {actionError && <p className="move-error" role="alert">{actionError}</p>}
+                                <button
+                                  className="button-primary action-button"
+                                  disabled={validVenues.length === 0}
+                                  onClick={applyMove}
+                                >
+                                  Apply move
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="locked-label">
+                            {stage.status[eventId] === 'COMPLETED' ? 'Locked · completed' : '—'}
+                          </span>
+                        )}
+                      </td>
                     </tr>
                   )
                 }) : (
-                  <tr><td className="empty-state" colSpan="7">No events match those filters.</td></tr>
+                  <tr><td className="empty-state" colSpan="8">No events match those filters.</td></tr>
                 )}
               </tbody>
             </table>
@@ -543,6 +931,7 @@ function App() {
       <footer className="page-footer">
         Sample festival data · Each event takes one time slot · Completed events are not changed when replanning
       </footer>
+      {launchOverlay}
     </main>
   )
 }

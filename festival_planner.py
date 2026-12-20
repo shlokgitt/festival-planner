@@ -239,6 +239,52 @@ def metrics(st):
                 done=sum(1 for e in act if st.status[e] == "COMPLETED"),
                 canc=sum(1 for e in EV if e not in act))
 
+def change_log_matches(before, st, log):
+    expected = {}
+    for e in EV:
+        b, a = before.get(e), st.plan.get(e)
+        if b and st.status.get(e) == "COMPLETED": continue
+        if b and not a: expected[e] = ("CANCELLED", -b["cost"])
+        elif b and a:
+            if (b["slot"], b["venue"]) != (a["slot"], a["venue"]):
+                expected[e] = ("MOVED", a["cost"] - b["cost"])
+            elif set(b["vols"]) != set(a["vols"]):
+                expected[e] = ("RESTAFFED", 0)
+        elif a and before: expected[e] = ("ADDED", a["cost"])
+    return len(expected) == len(log) and all(
+        expected.get(entry[0]) == (entry[1], entry[4]) for entry in log
+    )
+
+def scorecard(st, errs, stage_number, log_ok):
+    m = metrics(st)
+    invalid = {err.split(":", 1)[0] for err in errs if err.split(":", 1)[0] in EV}
+    feasible_done = sum(
+        1 for e in st.plan
+        if st.status[e] == "COMPLETED" and e not in invalid
+    )
+    completion = 30 * feasible_done / len(EV)
+    budget_share = m["spend"] / st.budget if st.budget else float("inf")
+    coverage = m["conf"] / len(EV)
+    budget_efficiency = (
+        20 * min(1, coverage / budget_share)
+        if 0 < budget_share <= 1 else 0
+    )
+    assigned = len({v for p in st.plan.values() for v in p["vols"]})
+    resources = 20 * assigned / len(VOLS)
+    adaptation = 20 * min(stage_number, 3) / 3
+    consistency = 10 if not errs and log_ok else 0
+    categories = [
+        ("Completed events", completion, 30),
+        ("Budget efficiency", budget_efficiency, 20),
+        ("Resource allocation", resources, 20),
+        ("Disruption response", adaptation, 20),
+        ("Schedule and cost consistency", consistency, 10),
+    ]
+    return {
+        "total": round(sum(item[1] for item in categories)),
+        "categories": [(name, round(points, 1), possible) for name, points, possible in categories],
+    }
+
 def table(st, moved):
     rows = ["| ID | Event | P | Slot | Room (seats) | Staff (min) | Status | Cost INR |", "|---|---|---|---|---|---|---|---|"]
     for e in sorted(EV):
@@ -254,10 +300,10 @@ def table(st, moved):
 def run(block_v04=False):
     st, out, prev_m, frozen = St(500000), [], None, {}
     if block_v04: st.holds.add(("V04", 6))
-    first = True
+    first, stage_number = True, 0
 
     def stage(title, now, apply, note):
-        nonlocal prev_m, frozen, first
+        nonlocal prev_m, frozen, first, stage_number
         before = copy.deepcopy(st.plan)
         apply()
         log = replan(st, now, {} if first else before)
@@ -265,11 +311,14 @@ def run(block_v04=False):
         assert not errs, errs
         frozen = {e: copy.deepcopy(p) for e, p in st.plan.items() if st.status[e] == "COMPLETED"}
         m = metrics(st); moved = {l[0] for l in log if l[1] == "MOVED"}
+        score = scorecard(st, errs, stage_number, change_log_matches(before, st, log))
         out.append(f"\n## {title}\n{note}\n")
         out.append(table(st, moved))
         out.append(f"\n**Total spend INR {m['spend']:,} | budget INR {st.budget:,} | remaining INR {m['remain']:,} | "
                    f"events confirmed {m['conf']}/30 (completed {m['done']}) | cancelled {m['canc']} | "
                    f"priority points {m['pts']} | volunteers with no shift {m['idle']}/50**")
+        out.append(f"\n**Case score estimate {score['total']}/100** — " +
+                   "; ".join(f"{name} {points:g}/{possible}" for name, points, possible in score["categories"]) + ".")
         if prev_m:
             out.append(f"\n**Impact:** spend {m['spend'] - prev_m['spend']:+,}; confirmed events {m['conf'] - prev_m['conf']:+d}; "
                        f"priority points {m['pts'] - prev_m['pts']:+d}; moved {len(moved)}; "
@@ -277,7 +326,7 @@ def run(block_v04=False):
             out.append("\n**Change log**\n\n| Event | Change | From | To | Cost delta | Reason |\n|---|---|---|---|---|---|")
             for e, k, f, t, d, r in log: out.append(f"| {e} {EV[e]['name']} | {k} | {f} | {t} | {d:+,} | {r} |")
             if not log: out.append("| - | none | | | | |")
-        prev_m = m; first = False
+        prev_m = m; first = False; stage_number += 1
         return log
 
     stage("Stage 0 - Initial plan", 0, lambda: None, "Budget INR 5,00,000. Every event placed in priority order at its timetable slot, cheapest adequate room.")
@@ -288,15 +337,15 @@ def run(block_v04=False):
         st.status["E09"] = "CANCELLED"; st.plan.pop("E09", None)
     stage("Update 1 - Speaker cancels (clock: D1 14-16, slots 0-1 completed)", 2, u1, "E09 loses its speaker; upcoming events otherwise untouched.")
 
-    def u2(): st.budget = 350000
-    stage("Update 2 - Sponsor withdraws, budget -30% to INR 3,50,000 (clock: D2 09-11, slots 0-3 completed)", 4, u2,
-          "Completed spend is sunk; the cap now covers completed + upcoming spend.")
-
-    def u3():
+    def u2():
         st.closed["V03"] = 5; st.closed["V06"] = 5
         st.allow["E14"] = ["V05", "V04"]          # replacement rooms offered: 120 and 220 seats
-    stage("Update 3 - Two venues close: V03 and V06 (clock: D2 11-13, slots 0-4 completed)", 5, u3,
+    stage("Update 2 - Two venues close: V03 and V06 (clock: D2 11-13, slots 0-4 completed)", 5, u2,
           "V03 (E14's room) and V06 close. Facilities offer only a 120-seat (V05) and a 220-seat (V04) room for the 200-person workshop.")
+
+    def u3(): st.budget = 350000
+    stage("Update 3 - Sponsor withdraws, budget -30% to INR 3,50,000 (clock: D2 11-13, slots 0-4 completed)", 5, u3,
+          "Completed spend is sunk; the new cap covers completed + upcoming spend.")
 
     def end(): pass
     stage("Final - Festival closed (all slots completed)", N, end, "Everything still scheduled has been delivered.")
